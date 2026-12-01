@@ -26,7 +26,11 @@
 </div>
 
 <div class="card">
-  <h2>最近 {{ runs|length }} 条探测结果</h2>
+  <h2>最近 {{ runs|length - extra_pinned }} 条探测结果{% if extra_pinned %}（另含 {{ extra_pinned }} 条故障首条失败）{% endif %}</h2>
+  <p class="muted">
+    库里只保留最近 20 条入库结果；某台探针从首次失败到下次成功前的
+    首条失败会额外保留（即使已超出最近 20 条），恢复或删除后按普通规则留存。
+  </p>
   {% if not runs %}
     <p class="muted">还没有记录，先点上面的按钮跑一轮。</p>
   {% else %}
@@ -41,7 +45,8 @@
         <td>{{ r.probe_name }}</td>
         <td>{{ '主探针' if r.probe_role == 'primary' else '备用探针' }}</td>
         <td style="word-break:break-all;">{{ r.url }}</td>
-        <td>{% if r.ok %}<span class="tag ok">成功</span>{% else %}<span class="tag bad">失败</span>{% endif %}</td>
+        <td>{% if r.ok %}<span class="tag ok">成功</span>{% else %}<span class="tag bad">失败</span>{% endif %}
+            {% if r.id in pinned_ids %}<span class="tag ok" style="background:#fef3c7;color:#b45309;">故障首条失败</span>{% endif %}</td>
         <td>{{ r.status_code if r.status_code is not none else '—' }}</td>
         <td>{{ r.elapsed_ms }} ms</td>
         <td class="meta" style="word-break:break-all;">{{ r.error or '' }}</td>

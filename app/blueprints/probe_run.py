@@ -8,10 +8,16 @@ bp = Blueprint("run", __name__, url_prefix="/runs")
 
 @bp.get("")
 def history():
+    runs = repo.history_view()
+    pinned_ids = {r["id"] for r in repo.pinned_first_failures()}
+    recent_ids = {r["id"] for r in repo.recent_runs()}
     return render_template(
         "runs.html",
         probes=repo.list_probes(),
-        runs=repo.recent_runs(),
+        runs=runs,
+        pinned_ids=pinned_ids,
+        # 超出最近 20 条、仅为故障首条失败而额外展示的条数
+        extra_pinned=len(pinned_ids - recent_ids),
         version=repo.get_version(),
     )
 

@@ -8,7 +8,7 @@ import sqlite3
 
 from flask import current_app
 
-from .db import get_db
+from .db import HISTORY_LIMIT, get_db, trim_history
 
 ROLE_PRIMARY = "primary"
 ROLE_STANDBY = "standby"
@@ -76,7 +76,9 @@ def add_probe(name, url, role=ROLE_STANDBY):
         if role == ROLE_PRIMARY:
             db.execute("UPDATE probe SET role = ?", (ROLE_STANDBY,))
         db.execute(
-            "INSERT INTO probe (name, url, role) VALUES (?, ?, ?)",
+            "INSERT INTO probe (name, url, role, created_at, updated_at) "
+            "VALUES (?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'), "
+            "        strftime('%Y-%m-%d %H:%M:%f','now'))",
             (name, url, role),
         )
         _bump_version(db)
@@ -112,7 +114,10 @@ def delete_probe(name):
             raise ConflictError(f"探针 {name} 已不存在")
         if row["role"] == ROLE_PRIMARY:
             raise ConflictError("不能删除主探针，请先把其他探针切换为主探针")
+        # 删除探针会让它的故障留存随外键级联消失，再按普通规则收紧一次历史：
+        # 若首条失败仍在最近 20 条内就留下，否则淘汰。
         db.execute("DELETE FROM probe WHERE name = ?", (name,))
+        trim_history(db)
         _bump_version(db)
         db.commit()
     except Exception:
@@ -207,21 +212,86 @@ def _to_dict(row):
 # ----------------------------------------------------------------- 探测历史
 
 def record_run(probe, ok, status_code, elapsed_ms, error):
+    """结果入库并同步故障留存，二者在同一事务里，任一失败整体回滚。
+
+    故障按探针实例（probe.id）和入库顺序计算：
+      * 失败且该实例没有未恢复的故障 -> 记下入库的这条为首条失败；
+      * 失败且故障仍在 -> 首条失败不变（仍可能落在最近 20 条之外）；
+      * 成功 -> 该实例故障结束，首条失败按普通历史规则留存；
+      * 迟到的结果按入库时的 probe.id 归属，同名重建后的探针各算各的。
+    探针实例已删除（probe_id 查不到）的结果只进入普通历史。
+    """
     db = get_db()
-    db.execute(
-        "INSERT INTO probe_run "
-        "(probe_name, probe_role, url, ok, status_code, elapsed_ms, error) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (probe["name"], probe["role"], probe["url"], int(ok),
-         status_code, elapsed_ms, error),
-    )
-    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        # 实例身份取入库那一刻的 probe.id（行已在内存里被删也不会误归属同名新探针）
+        try:
+            probe_id = probe["id"]
+        except (KeyError, IndexError, TypeError):
+            probe_id = None
+        if probe_id is not None and db.execute(
+            "SELECT 1 FROM probe WHERE id = ?", (probe_id,)
+        ).fetchone() is None:
+            # 实例已被删除：迟到结果只进入普通历史，不登记故障
+            probe_id = None
+
+        cur = db.execute(
+            "INSERT INTO probe_run "
+            "(probe_id, probe_name, probe_role, url, ok, status_code, elapsed_ms, error) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (probe_id, probe["name"], probe["role"], probe["url"], int(ok),
+             status_code, elapsed_ms, error),
+        )
+        run_id = cur.lastrowid
+
+        if probe_id is not None:
+            if ok:
+                # 恢复成功：结束本实例的故障，首条失败退回普通历史规则
+                db.execute(
+                    "DELETE FROM probe_first_failure WHERE probe_id = ?",
+                    (probe_id,),
+                )
+            else:
+                # 首次失败：仅在尚无故障时锁定这条；已有故障则不动
+                db.execute(
+                    "INSERT INTO probe_first_failure (probe_id, run_id) "
+                    "VALUES (?, ?) ON CONFLICT(probe_id) DO NOTHING",
+                    (probe_id, run_id),
+                )
+
+        trim_history(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
-def recent_runs(limit=20):
+def recent_runs(limit=HISTORY_LIMIT):
+    """最近入库的 limit 条（不含额外的故障留存）。"""
     return get_db().execute(
         "SELECT * FROM probe_run ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
+
+
+def pinned_first_failures():
+    """当前各实例仍在故障中的首条失败。"""
+    return get_db().execute(
+        "SELECT r.* FROM probe_first_failure f JOIN probe_run r ON r.id = f.run_id "
+        "ORDER BY r.id DESC"
+    ).fetchall()
+
+
+def history_view(limit=HISTORY_LIMIT):
+    """页面展示用：最近 limit 条 + 各实例故障首条失败，按入库顺序从新到旧。
+
+    首条失败若已在最近 limit 条内，只会出现一次；只有超出 limit 的
+    故障首条失败会让总行数多于 limit。
+    """
+    pinned = pinned_first_failures()
+    rows = {r["id"]: r for r in recent_runs(limit)}
+    for r in pinned:
+        rows.setdefault(r["id"], r)
+    return [rows[k] for k in sorted(rows, reverse=True)]
 
 
 def validate_url(url):
